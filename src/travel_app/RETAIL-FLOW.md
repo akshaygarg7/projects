@@ -71,7 +71,7 @@ sequenceDiagram
     actor User
     participant UI as Hotel Booking Modal
     participant API as Checkout/Webhook
-    participant DB as GoRASA Database
+    participant DB
     participant Pay as Zaakpay
     participant TBO as TBO Hotel API
     participant Cron as Reconciliation Cron
