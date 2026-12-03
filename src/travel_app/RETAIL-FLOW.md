@@ -1,6 +1,5 @@
 
 ### Hotel Happy Path
-
 ```mermaid
 sequenceDiagram
     actor User
@@ -26,12 +25,12 @@ sequenceDiagram
     API->>DB: Save Payment.orderId
     API-->>UI: Redirect to Zaakpay
     Pay-->>API: Signed successful-payment webhook
-    API->>DB: Transaction: conditionally claim Booking PENDING→BOOKING and mark Payment COMPLETED
+    API->>DB: In a transaction claim Booking PENDING to BOOKING and mark Payment COMPLETED
     Note over API,DB: Both state changes commit or roll back together
     API->>DB: Persist stable supplier client reference
     API->>TBO: Book with staged payload and client reference
     TBO-->>API: BookingId and confirmation details
-    API->>DB: Save supplier reference; mark Booking CONFIRMED remove staged payload
+    API->>DB: Save supplier reference and PNR, mark Booking CONFIRMED, remove staged payload
     API->>DB: Upsert retail Invoice(status=PAID) by bookingId
     API->>Mail: Schedule confirmation email separately
     Note over DB,Pay: Gateway order creation and TBO booking are external calls, outside DB transactions
@@ -80,11 +79,11 @@ sequenceDiagram
     API-->>Pay: Redirect to gateway
     alt Payment fails
         Pay-->>API: Failed payment webhook
-        API->>DB: Mark Payment FAILED, keep Booking unpaid
-        API-->>UI: Show payment failure, no supplier booking or refund
+        API->>DB: Mark Payment FAILED and keep Booking unpaid
+        API-->>UI: Show payment failure without supplier booking or refund
     else Payment succeeds
         Pay-->>API: Successful payment webhook
-        API->>DB: Mark Payment COMPLETED, claim Booking as BOOKING
+        API->>DB: Mark Payment COMPLETED and claim Booking as BOOKING
         API->>TBO: Submit hotel booking with stable client reference
         alt Definite TBO rejection
             TBO-->>API: Explicit booking rejection
@@ -92,10 +91,10 @@ sequenceDiagram
             API->>Pay: Initiate full refund (outside DB transaction)
             Pay-->>API: Refund result
             API->>DB: Record REFUNDED or REFUND_FAILED
-        else TBO confirms booking; local save succeeds
+        else TBO confirms booking and local save succeeds
             TBO-->>API: BookingId and confirmation details
-            API->>DB: Save supplier reference; mark CONFIRMED
-        else TBO confirms booking, local save fails
+            API->>DB: Save supplier reference and mark CONFIRMED
+        else TBO confirms booking but local save fails
             TBO-->>API: BookingId and confirmation details
             API->>DB: Retry saving confirmation
             API->>TBO: Request cancellation if save still fails
@@ -108,7 +107,7 @@ sequenceDiagram
                 API->>DB: Record cancelled booking and refund outcome
             else Cancellation pending or unknown
                 TBO-->>API: Pending/unknown
-                API->>DB: Keep BOOKING, save known IDs do not refund
+                API->>DB: Keep BOOKING and save known IDs without refund
                 API-->>UI: Show pending/manual review
                 Cron->>DB: Find hotel recovery marker
                 Cron->>TBO: Poll cancellation or get booking details by numeric BookingId
@@ -120,7 +119,7 @@ sequenceDiagram
                     Pay-->>Cron: Refund result
                     Cron->>DB: Record CANCELLED and refund outcome
                 else No BookingId or status remains unknown
-                    Cron->>DB: Keep manual-review state, no refund
+                    Cron->>DB: Keep manual-review state without refund
                 end
             end
         else TBO response is inconclusive
@@ -162,10 +161,10 @@ sequenceDiagram
     alt TBO does not return a usable request ID
         TBO-->>API: Error or inconclusive response
         API->>DB: Mark MANUAL_REVIEW
-        API-->>UI: Cancellation outcome unknown, no refund issued
+        API-->>UI: Cancellation outcome unknown with no refund issued
     else TBO returns change-request ID
         TBO-->>API: ChangeRequestId
-        API->>DB: Persist ID, supplier, and confirmed quote, status=PENDING
+        API->>DB: Persist ID, supplier, and confirmed quote with status PENDING
         API->>TBO: Get cancellation status
         alt Cancellation status is complete
             TBO-->>API: Status=2, actual refund and cancellation fee
@@ -176,7 +175,7 @@ sequenceDiagram
             API-->>UI: Show cancellation and refund result
         else Cancellation still pending or status lookup fails
             TBO-->>API: Pending or status unavailable
-            API-->>UI: Show cancellation pending, no refund yet
+            API-->>UI: Show cancellation pending with no refund yet
             Cron->>DB: Claim pending cancellation request
             Cron->>TBO: Poll saved ChangeRequestId
             TBO-->>Cron: Final status and actual refund details
