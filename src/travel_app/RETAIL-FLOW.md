@@ -71,7 +71,7 @@ sequenceDiagram
     actor User
     participant UI as Hotel Booking Modal
     participant API as Checkout/Webhook
-    participant DB
+    participant DB as GoRASA Database
     participant Pay as Zaakpay
     participant TBO as TBO Hotel API
     participant Cron as Reconciliation Cron
@@ -124,7 +124,7 @@ sequenceDiagram
                     Pay-->>Cron: Refund result
                     Cron->>DB: Update Booking and Payment with CANCELLED/refund outcome
                 else No BookingId or status remains unknown
-                    Cron->>DB: Update Booking with manual-review state; no refund
+                    Cron->>DB: Update Booking with manual-review state and no refund
                 end
             end
         else TBO response is inconclusive
@@ -145,6 +145,7 @@ sequenceDiagram
         end
     end
 ```
+
 
 
 #### Hotel cancellation
