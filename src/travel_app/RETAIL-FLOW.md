@@ -1,51 +1,55 @@
 
 ### Hotel Happy Path
+
+
 ```mermaid
 sequenceDiagram
     actor User
     participant UI as Hotel Booking Modal
-    participant API as GoRASA API
-    participant DB as GoRASA Database
+    participant API
+    participant DB
     participant TBO as TBO Hotel API
     participant Pay as Zaakpay
     participant Mail as Confirmation Email Worker
 
     User->>UI: Select room and enter guest details
-    UI->>API: Block / PreBook room
+    UI->>API: POST /api/tbo-hotels action=block
     API->>TBO: Validate booking code and price
     TBO-->>API: Confirmed booking code and price
-    UI->>API: Save pending booking and staged guest payload
+    API-->>UI: Return confirmed code, price and guest validation requirements
+    Note over UI: Validate required PAN or passport details, update the displayed price and cancellation terms without a blocking price prompt, then assemble the guest and room payload
+    UI->>API: POST /api/bookings with pending booking and staged guest payload
     API->>DB: Create Booking(status=PENDING, paymentStatus=PENDING)
-    DB-->>UI: bookingId
+    DB-->>API: Booking record created
+    API-->>UI: Return bookingId
+    Note over UI: Store bookingId and show pending confirmation. Optionally PATCH /api/profile if save-to-profile is selected, then show checkout
     User->>UI: Pay for booking
     UI->>API: POST /api/checkout(bookingId)
     API->>DB: Insert Payment(status=PENDING)
     API->>Pay: Create Zaakpay order
     Pay-->>API: Checkout URL / merchant transaction ID
     API->>DB: Save Payment.orderId
-    API-->>UI: Redirect to Zaakpay
+    API-->>UI: Return paymentUrl and paymentPayload or checkoutUrl
+    Note over UI,Pay: Submit the returned form payload or navigate to checkoutUrl
     Pay-->>API: Signed successful-payment webhook
-    API->>DB: In a transaction claim Booking PENDING to BOOKING and mark Payment COMPLETED
+    API->>DB: Transaction: update Booking PENDING to BOOKING and Payment to COMPLETED
     Note over API,DB: Both state changes commit or roll back together
-    API->>DB: Persist stable supplier client reference
+    API->>DB: Update Booking with stable supplier client reference
     API->>TBO: Book with staged payload and client reference
     TBO-->>API: BookingId and confirmation details
-    API->>DB: Save supplier reference and PNR, mark Booking CONFIRMED, remove staged payload
-    API->>DB: Upsert retail Invoice(status=PAID) by bookingId
+    API->>DB: Update Booking with supplier reference/PNR, CONFIRMED status and no staged payload
+    API->>DB: Upsert Invoice(status=PAID) by bookingId
     API->>Mail: Schedule confirmation email separately
     Note over DB,Pay: Gateway order creation and TBO booking are external calls, outside DB transactions
-    API-->>UI: Payment and booking confirmed
+    API-->>Pay: 303 redirect to /payment/success with bookingId
+    Pay-->>UI: Return browser to GoRASA payment status page
+    loop Poll until payment and booking reach a terminal state
+        UI->>API: GET /api/payment-status/:bookingId
+        API-->>UI: Return payment and booking status
+    end
     UI-->>User: Show confirmed hotel booking
 ```
 
-#### Atomicity and Idempotency
-
-- **Atomic payment claim:** The success webhook updates `Booking` and `Payment` in one Prisma transaction. A conditional `Booking.status=PENDING` update claims finalization; only the request that updates one row proceeds to TBO. A duplicate success webhook cannot claim the same pending booking again.
-- **Not end-to-end atomic:** Zaakpay order creation, TBO Book, local confirmation persistence, invoice creation, and email delivery are separate operations. A database transaction cannot roll back a gateway order or supplier booking. The flow therefore persists state and uses recovery/manual-review paths for uncertain outcomes.
-- **Supplier correlation:** Before TBO Book, the finalizer saves a stable `postPaymentClientReferenceId` and sends it with the supplier request. It supports request correlation, but does not guarantee exactly-once TBO booking or automatic lookup if TBO returns no numeric BookingId.
-- **Invoice idempotency:** After supplier confirmation, retail invoice creation uses an upsert keyed by the unique `bookingId`. If the booking is already confirmed, a repeated finalizer can retry the missing invoice without creating a second invoice.
-- **Checkout boundary:** The `Payment(PENDING)` insert, Zaakpay order creation, and subsequent `orderId` update are sequential rather than one transaction. A failure can leave a pending Payment without a saved order ID, or an external order without its local ID. Repeating checkout rejects an already-completed payment but replaces a prior non-completed Payment; it is not an idempotent request keyed by a client idempotency token.
-- **Refund boundary:** A hotel supplier failure refund is a Zaakpay call followed by local payment/booking updates; the provider call cannot be part of the database transaction. The post-payment hotel rejection path does not pass an explicit refund idempotency key, so uncertain refund outcomes require careful reconciliation.
 
 #### Hotel Database State Map
 
@@ -61,42 +65,44 @@ sequenceDiagram
 
 ### Hotel Failure and Recovery
 
-Refund attempts follow a definite supplier rejection or confirmed TBO cancellation. A timeout or unknown supplier outcome remains pending/manual review and is not automatically refunded.
 
 ```mermaid
 sequenceDiagram
     actor User
     participant UI as Hotel Booking Modal
     participant API as Checkout/Webhook
-    participant DB as GoRASA Database
+    participant DB
     participant Pay as Zaakpay
     participant TBO as TBO Hotel API
     participant Cron as Reconciliation Cron
 
     User->>UI: Pay for staged hotel booking
-    UI->>API: POST /api/checkout
-    API->>DB: Create pending payment and order
-    API-->>Pay: Redirect to gateway
+    UI->>API: POST /api/checkout with bookingId
+    API->>DB: Insert Payment(status=PENDING)
+    API->>Pay: Create Zaakpay order
+    Pay-->>API: Checkout URL and merchant transaction ID
+    API->>DB: Save Payment.orderId
+    API-->>UI: Return paymentUrl/paymentPayload or checkoutUrl
+    Note over UI,Pay: Submit the returned form payload or navigate to checkoutUrl
     alt Payment fails
-        Pay-->>API: Failed payment webhook
-        API->>DB: Mark Payment FAILED and keep Booking unpaid
-        API-->>UI: Show payment failure without supplier booking or refund
+        Pay->>API: POST /api/webhooks/zaakpay with failed payment result
+        API->>DB: Update Payment to FAILED and Booking paymentStatus to FAILED
     else Payment succeeds
-        Pay-->>API: Successful payment webhook
-        API->>DB: Mark Payment COMPLETED and claim Booking as BOOKING
+        Pay->>API: POST /api/webhooks/zaakpay with successful payment result
+        API->>DB: Transaction: update Payment to COMPLETED and claim Booking as BOOKING
         API->>TBO: Submit hotel booking with stable client reference
         alt Definite TBO rejection
             TBO-->>API: Explicit booking rejection
-            API->>DB: Mark BOOKING_FAILED and safe-to-refund marker
+            API->>DB: Update Booking to BOOKING_FAILED with safe-to-refund marker
             API->>Pay: Initiate full refund (outside DB transaction)
             Pay-->>API: Refund result
-            API->>DB: Record REFUNDED or REFUND_FAILED
+            API->>DB: Update Payment to REFUNDED or REFUND_FAILED
         else TBO confirms booking and local save succeeds
             TBO-->>API: BookingId and confirmation details
-            API->>DB: Save supplier reference and mark CONFIRMED
+            API->>DB: Update Booking with supplier reference and CONFIRMED status
         else TBO confirms booking but local save fails
             TBO-->>API: BookingId and confirmation details
-            API->>DB: Retry saving confirmation
+            API->>DB: Retry updating Booking with supplier confirmation
             API->>TBO: Request cancellation if save still fails
             TBO-->>API: Cancellation request ID
             API->>TBO: Check cancellation status
@@ -104,30 +110,38 @@ sequenceDiagram
                 TBO-->>API: Cancellation complete
                 API->>Pay: Initiate refund after supplier cancellation is confirmed
                 Pay-->>API: Refund result
-                API->>DB: Record cancelled booking and refund outcome
+                API->>DB: Update Booking and Payment with cancellation/refund outcome
             else Cancellation pending or unknown
                 TBO-->>API: Pending/unknown
-                API->>DB: Keep BOOKING and save known IDs without refund
-                API-->>UI: Show pending/manual review
-                Cron->>DB: Find hotel recovery marker
+                API->>DB: Keep Booking in BOOKING and save known IDs without refund
+                Cron->>DB: Find hotel recovery marker in Booking
                 Cron->>TBO: Poll cancellation or get booking details by numeric BookingId
                 TBO-->>Cron: Supplier status
                 alt Supplier booking confirmed
-                    Cron->>DB: Recover supplier reference and mark CONFIRMED
+                    Cron->>DB: Update Booking with recovered supplier reference and CONFIRMED status
                 else Cancellation confirmed with refund authority
                     Cron->>Pay: Retry refund with recovery idempotency key
                     Pay-->>Cron: Refund result
-                    Cron->>DB: Record CANCELLED and refund outcome
+                    Cron->>DB: Update Booking and Payment with CANCELLED/refund outcome
                 else No BookingId or status remains unknown
-                    Cron->>DB: Keep manual-review state without refund
+                    Cron->>DB: Update Booking with manual-review state; no refund
                 end
             end
         else TBO response is inconclusive
             TBO-->>API: Timeout or malformed response
-            API->>DB: Keep BOOKING and record outcome unknown
+            API->>DB: Keep Booking in BOOKING and record outcome unknown
             Note over API,Pay: Do not refund while supplier outcome is unknown.
-            API-->>UI: Show pending/manual review
             Note over API,DB: Automatic detail lookup requires a numeric TBO BookingId.
+        end
+    end
+    API-->>Pay: 303 redirect to /payment/success or /payment/failed with bookingId
+    Pay-->>UI: Return browser to payment result page
+    Note over UI: Failure page shows the failure/retry state while supplier/refund reconciliation continues in the backend when needed
+    opt Webhook result redirects to /payment/success?bookingId
+        Note over UI: Read bookingId and start payment-status polling
+        loop Poll while booking/payment is still processing
+            UI->>API: GET /api/payment-status/:bookingId
+            API-->>UI: Return payment and booking status
         end
     end
 ```
@@ -135,66 +149,60 @@ sequenceDiagram
 
 #### Hotel cancellation
 
-This sequence covers confirmed, paid hotel bookings. An unpaid `PENDING` hold is cancelled locally without a supplier cancellation or refund.
 
-The customer first reviews the cancellation estimate based on the policy saved with the booking. The supplier's completed cancellation status provides the final refund amount. A cancellation request is saved before contacting TBO; once TBO returns a change-request ID, that ID and the confirmed quote are persisted before the first status poll.
 
 ```mermaid
 sequenceDiagram
     actor User
     participant UI as Trips / Cancellation Dialog
     participant API as Cancellations API
-    participant DB as GoRASA Database
+    participant DB 
     participant TBO as TBO Hotel API
     participant Cron as Reconciliation Cron
     participant Pay as Zaakpay
 
     User->>UI: Request cancellation
-    UI->>API: GET /api/cancellations?bookingId
-    API->>DB: Verify ownership and booking status
+    UI->>API: GET /api/cancellations?bookingId={bookingId}
+    API->>DB: Read Booking to verify ownership and status
     API->>API: Estimate refund from saved hotel cancellation policy
     API-->>UI: Show estimated refund and fee
+    Note over UI: Display the estimate and hotel-policy disclaimer, then wait for user confirmation and a reason
     User->>UI: Confirm cancellation and reason
-    UI->>API: POST /api/cancellations with quote
+    UI->>API: POST /api/cancellations with bookingId, quote and reason
     API->>API: Revalidate quote and create CancellationRequest(SUBMITTING)
     API->>TBO: Send hotel cancellation request
     alt TBO does not return a usable request ID
         TBO-->>API: Error or inconclusive response
-        API->>DB: Mark MANUAL_REVIEW
+        API->>DB: Update CancellationRequest to MANUAL_REVIEW
         API-->>UI: Cancellation outcome unknown with no refund issued
     else TBO returns change-request ID
         TBO-->>API: ChangeRequestId
-        API->>DB: Persist ID, supplier, and confirmed quote with status PENDING
+        API->>DB: Create/update CancellationRequest with ID, supplier, quote and PENDING status
         API->>TBO: Get cancellation status
         alt Cancellation status is complete
             TBO-->>API: Status=2, actual refund and cancellation fee
-            API->>DB: Claim finalization
+            API->>DB: Claim CancellationRequest finalization
             API->>Pay: Issue idempotent refund up to amount paid
             Pay-->>API: Refund result
-            API->>DB: Mark booking cancelled and save refund outcome
+            API->>DB: Update Booking and Payment with cancelled/refund outcome
             API-->>UI: Show cancellation and refund result
         else Cancellation still pending or status lookup fails
             TBO-->>API: Pending or status unavailable
             API-->>UI: Show cancellation pending with no refund yet
-            Cron->>DB: Claim pending cancellation request
+            Note over UI: Display pending status and make clear that no refund has been issued
+            Cron->>DB: Claim pending CancellationRequest
             Cron->>TBO: Poll saved ChangeRequestId
             TBO-->>Cron: Final status and actual refund details
             alt Cancellation completed
                 Cron->>Pay: Retry idempotent refund
                 Pay-->>Cron: Refund result
-                Cron->>DB: Finalize cancelled booking and refund state
+                Cron->>DB: Update Booking, Payment and CancellationRequest with cancelled/refund state
             else Still pending
-                Cron->>DB: Keep request pending for next poll
+                Cron->>DB: Keep CancellationRequest pending for next poll
             end
         end
     end
 ```
-
-- Hotel cancellation quotes shown before confirmation are estimates; TBO's completed status supplies the final refunded amount and fee.
-- Zaakpay refunds are capped at the payment amount and keyed by the cancellation request ID to make retries idempotent.
-- A refund failure remains `REFUND_FAILED` and is retried by reconciliation; it is not presented as a successful refund.
-- If TBO accepts a cancellation but GoRASA never receives a change-request ID, automatic status polling is not possible. The request is sent to manual review without issuing a refund.
-
 
 ### End-to-End Flight Flow
 
