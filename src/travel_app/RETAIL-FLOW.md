@@ -1,9 +1,3 @@
-# GoRASA Retail Booking Flow — Architecture Reference
-
-> **Last updated:** 2026-12-03 (post-payment flight ticketing, multi-leg itineraries, and Zoho invoice sync)
-> Retail here means an authenticated user without a `companyId`.
-
----
 
 ## Table of Contents
 
@@ -17,10 +11,6 @@
 ---
 
 ## 1. End-to-End Hotel Non-CORP Flow
-
-For a user without a `companyId`, the room is pre-booked and its supplier booking payload is saved with a pending local booking. The user pays through the configured standard gateway (Zaakpay by default); only after successful payment does the webhook create the supplier booking.
-
-### Step-by-Step (5 phases)
 
 ```
 ┌──────────────────────────────────────────────────────────────────────┐
@@ -177,7 +167,7 @@ sequenceDiagram
     end
 ```
 
-### Non-CORP Payment Notes
+### Payment Notes
 
 - Standard checkout currently uses the booking's saved price; checkout does not call TBO to revalidate it.
 - `Pay Later` leaves the booking pending. Checkout rejects expired bookings and marks them `EXPIRED`.
@@ -187,7 +177,6 @@ sequenceDiagram
 - If TBO’s response is lost before GoRASA receives a numeric BookingId, the hotel detail API cannot automatically look it up by client reference; that case remains manual review.
 - Corporate wallet/ledger and company invoice terms do not apply to retail. Retail's paid invoice and Zoho sync are described in section 5.
 
-### Customer-Requested Cancellations
 
 #### Hotel cancellation
 
@@ -251,13 +240,8 @@ sequenceDiagram
 - A refund failure remains `REFUND_FAILED` and is retried by reconciliation; it is not presented as a successful refund.
 - If TBO accepts a cancellation but GoRASA never receives a change-request ID, automatic status polling is not possible. The request is sent to manual review without issuing a refund.
 
-#### Flight cancellation
 
-- The cancellation quote calls TBO `GetCancellationCharges` for each supplier booking ID and aggregates the refund/fee for a multi-leg itinerary. The confirmed quote is refreshed and checked when the customer submits the request.
-- GoRASA submits a cancellation for each supplier booking ID, persists the returned change-request IDs and quote, then checks each supplier status. The booking stays pending and no refund is issued until every leg is confirmed cancelled.
-- Reconciliation polls the saved IDs. Once all legs are cancelled, finalization refunds the captured Zaakpay payment and updates booking/invoice state. A partial/unknown supplier result or missing request ID is held for review without refund.
-
-## 4. End-to-End Flight Non-CORP Flow
+## 4. End-to-End Flight Flow
 
 The flight modal uses the same staged-booking pattern as hotels: it verifies fares before payment, stores the supplier payload locally, and sends Book/Ticket requests only after the payment webhook succeeds.
 
@@ -303,6 +287,7 @@ For a multi-leg return booking, the current finalizer forwards selected SSR data
 - If a reservation exists and the failure occurs before ticket submission (for example, a post-book fare/schedule change), the finalizer submits cancellation and checks the supplier status. Refund is allowed only after cancellation is confirmed.
 - Timeouts, malformed responses, partial return-itinerary fulfillment, or unknown supplier status remain pending/manual review without an automatic refund.
 
+
 ## 5. Standard Checkout and Invoice Lifecycle
 
 - `/api/checkout` routes users with `companyId` to corporate wallet checkout; retail users use the configured gateway (`Zaakpay` by default). Checkout authenticates the user and validates booking state/expiry. Hotel/flight bookings must include the staged post-payment supplier payload unless already supplier-confirmed.
@@ -311,15 +296,10 @@ For a multi-leg return booking, the current finalizer forwards selected SSR data
 - `GET /api/cron/create-invoices` also syncs eligible individual invoices to Zoho, creates/gets an individual customer by email, links the Zoho invoice to the local record, verifies totals, and sends the invoice-issued email. Failed provider sync remains visible for retry.
 - Corporate wallet debit/invoice terms, company customer mapping, and corporate Zoho payment handling are documented in `CORPORATE-FLOW.md`; these do not apply to retail checkout.
 
-### Implementation References
 
-| File | Responsibility |
-|---|---|
-| `src/components/HotelBookingModal.tsx` | Hotel PreBook, staged guest payload, retail checkout |
-| `src/components/FlightBookingModal.tsx` | FareQuote, passenger/SSR data, and one-/return-leg payload |
-| `src/app/api/checkout/route.ts` | Standard gateway checkout and Zaakpay order creation |
-| `src/lib/payment/payment-service.ts` | Zaakpay webhook, payment state, refund handling, and finalizer dispatch |
-| `src/lib/complete-post-payment-hotel.ts` | Post-payment hotel booking and recovery |
-| `src/lib/complete-post-payment-flight.ts` | Post-payment flight Book/Ticket and recovery |
-| `src/lib/individual-booking-invoice.ts` | Retail paid invoice creation after supplier confirmation |
-| `src/app/api/cron/create-invoices/route.ts` | Retail/corporate Zoho invoice sync and issue email |
+#### Flight cancellation
+
+- The cancellation quote calls TBO `GetCancellationCharges` for each supplier booking ID and aggregates the refund/fee for a multi-leg itinerary. The confirmed quote is refreshed and checked when the customer submits the request.
+- GoRASA submits a cancellation for each supplier booking ID, persists the returned change-request IDs and quote, then checks each supplier status. The booking stays pending and no refund is issued until every leg is confirmed cancelled.
+- Reconciliation polls the saved IDs. Once all legs are cancelled, finalization refunds the captured Zaakpay payment and updates booking/invoice state. A partial/unknown supplier result or missing request ID is held for review without refund.
+nd issue email |
