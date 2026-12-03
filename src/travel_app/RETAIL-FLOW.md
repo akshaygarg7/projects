@@ -1,65 +1,4 @@
 
-## Table of Contents
-
-1. [End-to-End Hotel Non-CORP Flow](#1-end-to-end-hotel-non-corp-flow)
-2. [Hotel Happy Path](#hotel-happy-path)
-3. [Hotel Failure and Recovery](#hotel-failure-and-recovery)
-4. [End-to-End Flight Non-CORP Flow](#4-end-to-end-flight-non-corp-flow)
-5. [Standard Checkout and Invoice Lifecycle](#5-standard-checkout-and-invoice-lifecycle)
-6. [Customer-Requested Cancellations](#customer-requested-cancellations)
-
----
-
-## 1. End-to-End Hotel Non-CORP Flow
-
-```
-┌──────────────────────────────────────────────────────────────────────┐
-│  PHASE 1: SEARCH                                                     │
-│  User → /hotels → CitySearchDropdown(mode="hotel") → /api/cities/tbo │
-│  → /api/tbo-hotels (action=search) → tbo-hotel-client.searchHotels() │
-│  → TBO Search + hotel images + calculatePrice() markup               │
-│  → Returns: hotel list with marked-up prices                         │
-└──────────────────────────────────────────────────────────────────────┘
-                              ↓
-┌──────────────────────────────────────────────────────────────────────┐
-│  PHASE 2: PRE-BOOK (Block)                                           │
-│  HotelBookingModal → /api/tbo-hotels (action=block)                  │
-│  → tbo-hotel-client.preBook(bookingCode) → TBO PreBook               │
-│  → Returns confirmed booking code, price/tax, cancellation deadline, │
-│     and guest validation requirements                                │
-│  → User is prompted if the pre-book price changed                    │
-└──────────────────────────────────────────────────────────────────────┘
-                              ↓
-┌──────────────────────────────────────────────────────────────────────┐
-│  PHASE 3: SAVE PENDING BOOKING                                       │
-│  HotelBookingModal → POST /api/bookings                              │
-│  → Creates Booking with type=HOTEL, marked-up price, original price, │
-│     markup/promo, PNR, dates, room and post-payment supplier payload  │
-│  → status: PENDING; paymentStatus: PENDING                            │
-│  → UI shows booking details and proceeds to checkout                  │
-└──────────────────────────────────────────────────────────────────────┘
-                              ↓
-┌──────────────────────────────────────────────────────────────────────┐
-│  PHASE 4: STANDARD PAYMENT CHECKOUT                                  │
-│  CheckoutButton → POST /api/checkout { bookingId, gateway }          │
-│  → Route validates state and expiry; staged hotel payload is required│
-│  → Applies eligible discounts (bounded by markup) to saved price     │
-│  → createCheckout() creates Payment(status=PENDING) and Zaakpay order│
-│  → Browser redirects to the returned gateway checkout URL            │
-└──────────────────────────────────────────────────────────────────────┘
-                              ↓
-┌──────────────────────────────────────────────────────────────────────┐
-│  PHASE 5: PAYMENT RESULT & TBO BOOK                                  │
-│  Zaakpay → /api/webhooks/zaakpay                                     │
-│  → Success: Payment=COMPLETED; atomically claim staged hotel booking │
-│  → Call TBO Book; success saves TBO ID and sets Booking=CONFIRMED    │
-│  → Send confirmation email only after supplier confirmation          │
-│  → Failure: Payment=FAILED; booking paymentStatus=FAILED             │
-│  → Definite supplier failure triggers a full payment refund           │
-│  → Uncertain supplier result stays BOOKING; no automatic refund       │
-└──────────────────────────────────────────────────────────────────────┘
-```
-
 ### Hotel Happy Path
 
 ```mermaid
@@ -68,9 +7,9 @@ sequenceDiagram
     participant UI as Hotel Booking Modal
     participant API as GoRASA API
     participant DB as GoRASA Database
-    participant Pay as Zaakpay
     participant TBO as TBO Hotel API
-    participant Mail as Email Service
+    participant Pay as Zaakpay
+    participant Mail as Confirmation Email Worker
 
     User->>UI: Select room and enter guest details
     UI->>API: Block / PreBook room
@@ -81,22 +20,49 @@ sequenceDiagram
     DB-->>UI: bookingId
     User->>UI: Pay for booking
     UI->>API: POST /api/checkout(bookingId)
-    API->>DB: Create pending Payment and Zaakpay order
-    API-->>Pay: Redirect user to payment
-    Pay-->>API: Successful payment webhook
-    API->>DB: Mark Payment COMPLETED and claim Booking as BOOKING
-    API->>TBO: Book using staged payload and stable client reference
+    API->>DB: Insert Payment(status=PENDING)
+    API->>Pay: Create Zaakpay order
+    Pay-->>API: Checkout URL / merchant transaction ID
+    API->>DB: Save Payment.orderId
+    API-->>UI: Redirect to Zaakpay
+    Pay-->>API: Signed successful-payment webhook
+    API->>DB: Transaction: conditionally claim Booking PENDING→BOOKING and mark Payment COMPLETED
+    Note over API,DB: Both state changes commit or roll back together
+    API->>DB: Persist stable supplier client reference
+    API->>TBO: Book with staged payload and client reference
     TBO-->>API: BookingId and confirmation details
-    API->>DB: Save supplier reference and mark Booking CONFIRMED
-    API->>DB: Create PAID retail invoice from captured payment
-    API->>Mail: Send booking confirmation
+    API->>DB: Save supplier reference; mark Booking CONFIRMED; remove staged payload
+    API->>DB: Upsert retail Invoice(status=PAID) by bookingId
+    API->>Mail: Schedule confirmation email separately
+    Note over DB,Pay: Gateway order creation and TBO booking are external calls, outside DB transactions
     API-->>UI: Payment and booking confirmed
     UI-->>User: Show confirmed hotel booking
 ```
 
+#### Atomicity and Idempotency
+
+- **Atomic payment claim:** The success webhook updates `Booking` and `Payment` in one Prisma transaction. A conditional `Booking.status=PENDING` update claims finalization; only the request that updates one row proceeds to TBO. A duplicate success webhook cannot claim the same pending booking again.
+- **Not end-to-end atomic:** Zaakpay order creation, TBO Book, local confirmation persistence, invoice creation, and email delivery are separate operations. A database transaction cannot roll back a gateway order or supplier booking. The flow therefore persists state and uses recovery/manual-review paths for uncertain outcomes.
+- **Supplier correlation:** Before TBO Book, the finalizer saves a stable `postPaymentClientReferenceId` and sends it with the supplier request. It supports request correlation, but does not guarantee exactly-once TBO booking or automatic lookup if TBO returns no numeric BookingId.
+- **Invoice idempotency:** After supplier confirmation, retail invoice creation uses an upsert keyed by the unique `bookingId`. If the booking is already confirmed, a repeated finalizer can retry the missing invoice without creating a second invoice.
+- **Checkout boundary:** The `Payment(PENDING)` insert, Zaakpay order creation, and subsequent `orderId` update are sequential rather than one transaction. A failure can leave a pending Payment without a saved order ID, or an external order without its local ID. Repeating checkout rejects an already-completed payment but replaces a prior non-completed Payment; it is not an idempotent request keyed by a client idempotency token.
+- **Refund boundary:** A hotel supplier failure refund is a Zaakpay call followed by local payment/booking updates; the provider call cannot be part of the database transaction. The post-payment hotel rejection path does not pass an explicit refund idempotency key, so uncertain refund outcomes require careful reconciliation.
+
+#### Hotel Database State Map
+
+| Event | `Booking` | `Payment` | `Invoice` | Atomicity |
+|---|---|---|---|---|
+| Save guests and supplier payload | `PENDING`, `paymentStatus=PENDING` | Not created by this request | — | Booking and staged payload saved in one create |
+| Start checkout | Remains `PENDING` | Insert `PENDING`, then attach Zaakpay `orderId` | — | Payment insert/order create/orderId update are separate steps |
+| Successful webhook | `PENDING → BOOKING`, `paymentStatus=COMPLETED` | `COMPLETED` | — | Booking claim and Payment update share one DB transaction |
+| TBO confirms | `BOOKING → CONFIRMED`, supplier ref/PNR saved; staged payload removed | `COMPLETED` | Upsert `PAID` by unique `bookingId` | Supplier call, Booking update, and invoice upsert are not one transaction |
+| Definite TBO rejection | `BOOKING → BOOKING_FAILED` (then cancelled/refunded if refund succeeds) | `REFUNDED` or `REFUND_FAILED` | No retail invoice | Refund is external; on success local Payment/Booking updates share a DB transaction |
+| Failed gateway payment | Remains `PENDING`, `paymentStatus=FAILED` | `FAILED` | — | Payment and booking paymentStatus updates share a DB transaction |
+| Supplier response/local outcome uncertain | Keep `BOOKING` for reconciliation/manual review | Do not refund automatically | No retail invoice until confirmed | Persist known supplier IDs/state separately; reconcile before refund |
+
 ### Hotel Failure and Recovery
 
-Refunds are issued for definite supplier rejection or after TBO cancellation is confirmed. A timeout or unknown supplier outcome remains pending/manual review and is not automatically refunded.
+Refund attempts follow a definite supplier rejection or confirmed TBO cancellation. A timeout or unknown supplier outcome remains pending/manual review and is not automatically refunded.
 
 ```mermaid
 sequenceDiagram
@@ -122,8 +88,8 @@ sequenceDiagram
         API->>TBO: Submit hotel booking with stable client reference
         alt Definite TBO rejection
             TBO-->>API: Explicit booking rejection
-            API->>DB: Mark BOOKING_FAILED and refund pending
-            API->>Pay: Initiate idempotent full refund
+            API->>DB: Mark BOOKING_FAILED and safe-to-refund marker
+            API->>Pay: Initiate full refund (outside DB transaction)
             Pay-->>API: Refund result
             API->>DB: Record REFUNDED or REFUND_FAILED
         else TBO confirms booking; local save succeeds
@@ -137,7 +103,7 @@ sequenceDiagram
             API->>TBO: Check cancellation status
             alt Cancellation confirmed
                 TBO-->>API: Cancellation complete
-                API->>Pay: Initiate idempotent refund
+                API->>Pay: Initiate refund after supplier cancellation is confirmed
                 Pay-->>API: Refund result
                 API->>DB: Record cancelled booking and refund outcome
             else Cancellation pending or unknown
@@ -150,7 +116,7 @@ sequenceDiagram
                 alt Supplier booking confirmed
                     Cron->>DB: Recover supplier reference and mark CONFIRMED
                 else Cancellation confirmed with refund authority
-                    Cron->>Pay: Retry idempotent refund
+                    Cron->>Pay: Retry refund with recovery idempotency key
                     Pay-->>Cron: Refund result
                     Cron->>DB: Record CANCELLED and refund outcome
                 else No BookingId or status remains unknown
@@ -166,16 +132,6 @@ sequenceDiagram
         end
     end
 ```
-
-### Payment Notes
-
-- Standard checkout currently uses the booking's saved price; checkout does not call TBO to revalidate it.
-- `Pay Later` leaves the booking pending. Checkout rejects expired bookings and marks them `EXPIRED`.
-- A failed gateway payment marks `paymentStatus` as `FAILED`; the webhook leaves the booking status `PENDING`.
-- Successful payment triggers TBO Book; confirmation email is sent only after TBO confirms.
-- A definite TBO booking rejection triggers a full refund. If the supplier outcome is uncertain, the booking remains in `BOOKING` and no refund is issued until cancellation or absence is established.
-- If TBO’s response is lost before GoRASA receives a numeric BookingId, the hotel detail API cannot automatically look it up by client reference; that case remains manual review.
-- Corporate wallet/ledger and company invoice terms do not apply to retail. Retail's paid invoice and Zoho sync are described in section 5.
 
 
 #### Hotel cancellation
@@ -241,65 +197,9 @@ sequenceDiagram
 - If TBO accepts a cancellation but GoRASA never receives a change-request ID, automatic status polling is not possible. The request is sent to manual review without issuing a refund.
 
 
-## 4. End-to-End Flight Flow
+### End-to-End Flight Flow
 
-The flight modal uses the same staged-booking pattern as hotels: it verifies fares before payment, stores the supplier payload locally, and sends Book/Ticket requests only after the payment webhook succeeds.
-
-```text
-1. SEARCH
-   /flights → POST /api/tbo (search) → TBO flight results and marked-up fares
-
-2. FARE QUOTE
-   FlightBookingModal → POST /api/tbo (fare-quote) for each selected leg
-   → Save quoted fare/fare breakdown; prompt before accepting a changed fare
-
-3. SAVE PENDING BOOKING
-   POST /api/bookings → Booking(status=PENDING, paymentStatus=PENDING)
-   → metadata.postPaymentFlight holds TraceId/ResultIndex, passenger payload,
-     fare breakdown, LCC SSR selections, and each return-itinerary leg
-
-4. STANDARD CHECKOUT
-   POST /api/checkout → validate pending/unexpired booking and saved payload
-   → Apply saved discounts, create pending Payment and Zaakpay order
-   → Browser redirects to gateway; no TBO booking is sent yet
-
-5. PAYMENT WEBHOOK
-   Zaakpay success → mark Payment COMPLETED and claim Booking as BOOKING
-   → completePostPaymentFlightBooking() starts supplier fulfillment
-
-6. SUPPLIER BOOK/TICKET
-   Non-LCC: TBO Book → persist BookingId/PNR → TBO Ticket
-   LCC: TBO Ticket directly with selected SSR
-   Return itinerary: process each leg and retain the supplier references/PNRs
-
-7. CONFIRMATION
-   Save ticket references/passenger details → Booking=CONFIRMED
-   → Create local PAID retail invoice and send booking confirmation
-```
-
-Passenger fare breakdown is retained and applied to each return leg. LCC selections may include baggage, meals, seats, and special services. Final ticketing/SSR support is determined by the selected itinerary and TBO response.
-For a multi-leg return booking, the current finalizer forwards selected SSR data with the first leg's ticket request only.
 
 ### Flight Failure and Recovery
 
-- A definite rejection before any reservation is created is marked `BOOKING_FAILED` and is eligible for a full gateway refund.
-- If a non-LCC reservation exists but ticketing fails, the booking and supplier reference remain in `BOOKING` for manual/reconciliation review; the current finalizer does not automatically cancel or refund that ticketing-API failure.
-- If a reservation exists and the failure occurs before ticket submission (for example, a post-book fare/schedule change), the finalizer submits cancellation and checks the supplier status. Refund is allowed only after cancellation is confirmed.
-- Timeouts, malformed responses, partial return-itinerary fulfillment, or unknown supplier status remain pending/manual review without an automatic refund.
-
-
-## 5. Standard Checkout and Invoice Lifecycle
-
-- `/api/checkout` routes users with `companyId` to corporate wallet checkout; retail users use the configured gateway (`Zaakpay` by default). Checkout authenticates the user and validates booking state/expiry. Hotel/flight bookings must include the staged post-payment supplier payload unless already supplier-confirmed.
-- Standard checkout uses the locally saved price; its current revalidation helper returns that saved price and does not call TBO. Fare verification happens in the hotel PreBook or flight FareQuote step.
-- On a successful Zaakpay webhook, payment and booking state are updated transactionally before the hotel/flight finalizer runs. Hotel and flight local invoices are created as `PAID` only after a paid booking is supplier-confirmed.
-- `GET /api/cron/create-invoices` also syncs eligible individual invoices to Zoho, creates/gets an individual customer by email, links the Zoho invoice to the local record, verifies totals, and sends the invoice-issued email. Failed provider sync remains visible for retry.
-- Corporate wallet debit/invoice terms, company customer mapping, and corporate Zoho payment handling are documented in `CORPORATE-FLOW.md`; these do not apply to retail checkout.
-
-
-#### Flight cancellation
-
-- The cancellation quote calls TBO `GetCancellationCharges` for each supplier booking ID and aggregates the refund/fee for a multi-leg itinerary. The confirmed quote is refreshed and checked when the customer submits the request.
-- GoRASA submits a cancellation for each supplier booking ID, persists the returned change-request IDs and quote, then checks each supplier status. The booking stays pending and no refund is issued until every leg is confirmed cancelled.
-- Reconciliation polls the saved IDs. Once all legs are cancelled, finalization refunds the captured Zaakpay payment and updates booking/invoice state. A partial/unknown supplier result or missing request ID is held for review without refund.
-nd issue email |
+### Flight cancellation
