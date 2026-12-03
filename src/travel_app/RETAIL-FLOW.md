@@ -84,10 +84,10 @@ sequenceDiagram
     API->>DB: Create pending Payment and Zaakpay order
     API-->>Pay: Redirect user to payment
     Pay-->>API: Successful payment webhook
-    API->>DB: Mark Payment COMPLETED; claim Booking as BOOKING
+    API->>DB: Mark Payment COMPLETED and claim Booking as BOOKING
     API->>TBO: Book using staged payload and stable client reference
     TBO-->>API: BookingId and confirmation details
-    API->>DB: Save supplier reference; mark Booking CONFIRMED
+    API->>DB: Save supplier reference and mark Booking CONFIRMED
     API->>DB: Create PAID retail invoice from captured payment
     API->>Mail: Send booking confirmation
     API-->>UI: Payment and booking confirmed
